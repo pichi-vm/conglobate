@@ -1046,7 +1046,7 @@ Require `dev.pichi.carapace.verity.hash` once on a manifest containing scutes.
 Producers stamp the final sealed root and preserve it through build binding;
 extend updates it together with the automatic boot command-line binding.
 Boot-only artifacts have no carapace root annotation. Keep the existing
-per-scute salt and decompressed size for Pichi to reconstruct headers and trees.
+per-scute salt and data-block count for Pichi to reconstruct headers and trees.
 Manifest verity parameters are optional: `data-block-size` and `hash-block-size`
 default to 4096 and must be powers of two between 512 and 524288 bytes.
 `version` is fixed at 1 and may be omitted. Supplied block sizes and version
@@ -1076,18 +1076,17 @@ to accept existing layers with shorter suffixes. Identical
 COW bytes retain their blob digest, but independently sealed layers have
 different salts, verity trees and roots.
 
-The verity data-block count is derived by rounding the exact decompressed
-scute size up to the chain's data block size. Its padded byte extent must
-fit in `u64`; only the final block may be partial. There is no separate
-block-count annotation.
+Every scute contains whole verity data blocks. Multiply its block count by
+the chain's data block size to obtain its exact decompressed byte length.
+The product must fit in `u64`. Reject short or excess data.
 
 Every scute descriptor must include three content-identity string annotations:
 
 - `dev.pichi.scute.digest`: SHA-256 of the exact decompressed scute bytes,
   encoded as `sha256:` followed by 64 hexadecimal digits. Consumers accept
   either hexadecimal case; producers emit lowercase.
-- `dev.pichi.scute.size`: the exact decompressed byte count as a positive
-  decimal string, without block padding added by a consumer.
+- `dev.pichi.scute.blocks`: the number of verity data blocks in the
+  decompressed scute, as a positive decimal string.
 - `dev.pichi.scute.verity.digest`: SHA-256 of the complete generated verity
   file, using the same digest encoding. This includes the canonical header
   (zero UUID), header padding, and all tree blocks and padding.
@@ -1738,8 +1737,8 @@ comparison or packing failures reject sealing. There is no image-to-carapace
 import/conversion step.
 
 Scute wire parsing belongs to devmap-snapshot. Carapace owns read-only loop,
-verity and snapshot assembly. Consumers must bound decompression by the
-required decompressed size and derive the verity block count from that size.
+verity and snapshot assembly. Consumers must bound decompression by the byte
+length derived from the declared block count and data block size.
 Pichi supplies prepared data/hash files in the cache. Conglobate passes
 its cache and authenticated index selection to the binary's `FromIndex`
 implementation for `carapace::Chain`. It walks scutes in reverse manifest order,
@@ -1752,10 +1751,10 @@ header's salt prefix supplies the preceding root; the walk must end at the base.
 Carapace validates the retained files' actual headers before activation and
 checks every consumed block through dm-verity.
 Conglobate does not decompress inputs, regenerate their trees, scan their
-payloads to discover roots, or compare header parameters with reconstruction
-annotations. Those annotations exist for Pichi's preparation. Firmware and
-configuration reads still authenticate their OCI identities; output copies
-still authenticate the encoded blobs while copying them.
+payloads to discover roots, or compare salts with reconstruction annotations.
+The selected header must match the declared data block count and size.
+Firmware and configuration reads still authenticate their OCI identities; output
+copies still authenticate the encoded blobs while copying them.
 A private read-only linear mapping provides Conglobate's fallible consumer-close
 boundary without removing shared
 Carapace mappings. Its retained Carapace file keeps the immutable stack alive.

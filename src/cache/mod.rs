@@ -393,10 +393,8 @@ pub(crate) mod tests {
             let key = hex::encode(Sha256::digest(header.encode()));
             std::fs::write(directory.join(format!("{key}.verity")), &tree).unwrap();
             let size = header.parameters.data_size().unwrap();
-            if compressed || data.len() as u64 != size {
-                let mut padded = data.to_vec();
-                padded.resize(size as usize, 0);
-                std::fs::write(directory.join(format!("{size}.deflated")), padded).unwrap();
+            if compressed {
+                std::fs::write(directory.join(format!("{size}.deflated")), data).unwrap();
             }
             let descriptor = crate::artifact::ScuteDescriptor {
                 media_type: crate::artifact::Compressable::Raw(Default::default()),
@@ -404,7 +402,7 @@ pub(crate) mod tests {
                 size: bytes.len() as u64,
                 annotations: crate::artifact::ScuteAnnotations {
                     digest: Digest::Sha256(Sha256::digest(data).into()),
-                    size: std::num::NonZeroU64::new(data.len() as u64).unwrap().into(),
+                    blocks: header.parameters.data.count.into(),
                     verity_digest: Digest::Sha256(Sha256::digest(&tree).into()),
                     salt: devmap_verity::Salt::new(&parent).unwrap().into(),
                 },
@@ -589,7 +587,7 @@ pub(crate) mod tests {
     fn manifest_tip_is_captured_without_scanning_encoded_scutes() {
         let store = Store::new();
         let (base, base_root) = store.scute(&[7; 8192], [0; 32], false);
-        let (top, top_root) = store.scute(&[9; 4097], base_root, true);
+        let (top, top_root) = store.scute(&[9; 8192], base_root, true);
         let layers = vec![base, top];
         let image = store.chain_image(layers.clone(), top_root);
         assert_eq!(image.root(), Some(top_root));
@@ -679,7 +677,7 @@ pub(crate) mod tests {
         use crate::cache::FromIndex as _;
         let store = Store::new();
         let (base, base_root) = store.scute(&[1; 8192], [0; 32], false);
-        let (middle, middle_root) = store.scute(&[2; 4097], base_root, true);
+        let (middle, middle_root) = store.scute(&[2; 8192], base_root, true);
         let (tip, tip_root) = store.scute(&[3; 8192], middle_root, false);
         let cache = store.open();
         for (layers, valid) in [
@@ -777,13 +775,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn compressed_and_partial_inputs_use_prepared_data_including_single_block_trees() {
+    fn raw_and_compressed_scutes_use_whole_data_blocks() {
         use crate::cache::FromIndex as _;
         use std::os::unix::fs::FileExt as _;
         for (size, compressed) in [
             (4096, false),
-            (4097, false),
-            (4097, true),
+            (8192, false),
+            (8192, true),
             (129 * 4096, false),
         ] {
             let store = Store::new();
@@ -793,11 +791,23 @@ pub(crate) mod tests {
                 std::fs::remove_file(store.path(base.digest())).unwrap();
             }
             let chain = carapace::Chain::from_index(&store.open(), &image).unwrap();
-            let mut bytes = vec![0; size.div_ceil(4096) * 4096];
+            let mut bytes = vec![0; size];
             chain.scutes[0].data.read_exact_at(&mut bytes, 0).unwrap();
-            assert!(bytes[..size].iter().all(|b| *b == 3));
-            assert!(bytes[size..].iter().all(|b| *b == 0));
+            assert!(bytes.iter().all(|b| *b == 3));
         }
+    }
+
+    #[test]
+    fn prepared_geometry_must_match_the_compressed_scute() {
+        use crate::cache::FromIndex as _;
+        let store = Store::new();
+        let (mut layer, root) = store.scute(&[7; 8192], [0; 32], true);
+        let crate::artifact::Layer::Scute(scute) = &mut layer else {
+            unreachable!()
+        };
+        scute.annotations.blocks = std::num::NonZeroU64::MIN.into();
+        let image = store.chain_image(vec![layer], root);
+        assert!(carapace::Chain::from_index(&store.open(), &image).is_err());
     }
 
     #[test]
@@ -810,7 +820,7 @@ pub(crate) mod tests {
                 serde_json::from_slice(&store.manifest_bytes(vec![layer], root)).unwrap();
             for key in [
                 "dev.pichi.scute.digest",
-                "dev.pichi.scute.size",
+                "dev.pichi.scute.blocks",
                 "dev.pichi.scute.verity.digest",
             ] {
                 let mut manifest = original.clone();
@@ -836,8 +846,7 @@ pub(crate) mod tests {
             use devmap_verity::{Algorithm, Format as _, HashType, Header, Parameters, Salt};
             use std::{io::Cursor, num::NonZero};
             let block = BlockSize::from_bytes(NonZero::new(4096).unwrap()).unwrap();
-            let mut data = self.to_vec();
-            data.resize(data.len().div_ceil(4096) * 4096, 0);
+            assert_eq!(self.len() % 4096, 0);
             let header = Header {
                 uuid: [0; 16],
                 parameters: Parameters {
@@ -846,13 +855,13 @@ pub(crate) mod tests {
                     salt: Salt::new(&parent).unwrap(),
                     data: Geometry {
                         size: block,
-                        count: NonZero::new(data.len() as u64 / 4096).unwrap(),
+                        count: NonZero::new(self.len() as u64 / 4096).unwrap(),
                     },
                     hash: block,
                 },
             };
             let mut tree = Cursor::new(Vec::new());
-            let root = header.format(data.as_slice(), &mut tree).unwrap();
+            let root = header.format(self, &mut tree).unwrap();
             (header, tree.into_inner(), root.as_ref().try_into().unwrap())
         }
     }

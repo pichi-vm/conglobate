@@ -64,7 +64,7 @@ impl SealedScute {
         ScuteReader {
             file: self.data.as_file(),
             position: 0,
-            length: self.descriptor.annotations.size.get(),
+            length: self.descriptor.annotations.blocks.get() * 4096,
         }
     }
 }
@@ -216,9 +216,7 @@ impl<'w> Scratch<'w> {
             size,
             annotations: ScuteAnnotations {
                 digest: Digest::Sha256(data_digest.into()),
-                size: NonZero::new(bytes)
-                    .expect("sealed scute is nonempty")
-                    .into(),
+                blocks: data_blocks.into(),
                 verity_digest: Digest::Sha256(verity_digest.into()),
                 salt: header.parameters.salt.into(),
             },
@@ -363,7 +361,7 @@ mod tests {
             Digest::Sha256(Sha256::digest(plain).into())
         );
         assert_eq!(
-            sealed.descriptor().annotations.size.get(),
+            sealed.descriptor().annotations.blocks.get() * 4096,
             plain.len() as u64
         );
         blob

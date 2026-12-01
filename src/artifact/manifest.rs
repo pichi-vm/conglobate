@@ -145,9 +145,9 @@ pub struct ScuteAnnotations {
     /// Required SHA-256 of the exact decompressed bytes.
     #[serde(rename = "dev.pichi.scute.digest")]
     pub digest: Digest,
-    /// Required exact decompressed byte count as a decimal annotation string.
-    #[serde(rename = "dev.pichi.scute.size")]
-    pub size: AsString<std::num::NonZeroU64>,
+    /// Number of complete verity data blocks in the decompressed scute.
+    #[serde(rename = "dev.pichi.scute.blocks")]
+    pub blocks: AsString<std::num::NonZeroU64>,
     /// Required SHA-256 of the complete generated verity file, including its
     /// header and padding. This is distinct from the verity root.
     #[serde(rename = "dev.pichi.scute.verity.digest")]
@@ -279,14 +279,15 @@ impl Manifest {
                     value: d.annotations.digest.to_string(),
                 });
             }
-            let size = d.annotations.size.get();
+            let blocks = d.annotations.blocks.get();
             let block_size = u64::from(self.annotations.verity.data_block_size.bytes().get());
-            if size.div_ceil(block_size).checked_mul(block_size).is_none()
-                || (!layer.is_zstd_variant() && size != d.size)
+            if blocks
+                .checked_mul(block_size)
+                .is_none_or(|size| !layer.is_zstd_variant() && size != d.size)
             {
                 return Err(ManifestValidationError::BadScuteAnnotation {
-                    key: "dev.pichi.scute.size",
-                    value: size.to_string(),
+                    key: "dev.pichi.scute.blocks",
+                    value: blocks.to_string(),
                 });
             }
             let parent =
@@ -416,10 +417,10 @@ mod tests {
     }
 
     #[test]
-    fn scute_size_is_a_required_positive_decimal_annotation() {
+    fn scute_blocks_is_a_required_positive_decimal_annotation() {
         let annotations = ScuteAnnotations {
             digest: Digest::Sha256([0x11; 32]),
-            size: NonZeroU64::new(1024).unwrap().into(),
+            blocks: NonZeroU64::new(1).unwrap().into(),
             verity_digest: Digest::Sha256([0x22; 32]),
             salt: Salt::new(&[0]).unwrap().into(),
         };
@@ -428,9 +429,10 @@ mod tests {
         missing
             .as_object_mut()
             .unwrap()
-            .remove("dev.pichi.scute.size");
+            .remove("dev.pichi.scute.blocks");
+        missing["dev.pichi.scute.size"] = "4096".into();
         assert!(serde_json::from_value::<ScuteAnnotations>(missing).is_err());
-        assert_eq!(json["dev.pichi.scute.size"], "1024");
+        assert_eq!(json["dev.pichi.scute.blocks"], "1");
         assert_eq!(
             serde_json::from_value::<ScuteAnnotations>(json.clone()).unwrap(),
             annotations
@@ -444,7 +446,7 @@ mod tests {
             serde_json::Value::Null,
         ] {
             let mut json = json.clone();
-            json["dev.pichi.scute.size"] = invalid;
+            json["dev.pichi.scute.blocks"] = invalid;
             assert!(serde_json::from_value::<ScuteAnnotations>(json).is_err());
         }
     }
@@ -457,13 +459,13 @@ mod tests {
         assert!(serde_json::from_value::<ScuteAnnotations>(legacy.clone()).is_err());
         let mut current = legacy;
         current["dev.pichi.scute.digest"] = format!("sha256:{}", "12".repeat(32)).into();
-        current["dev.pichi.scute.size"] = "8192".into();
+        current["dev.pichi.scute.blocks"] = "2".into();
         current["dev.pichi.scute.verity.digest"] = format!("sha256:{}", "34".repeat(32)).into();
         let annotations: ScuteAnnotations = serde_json::from_value(current.clone()).unwrap();
         assert_eq!(serde_json::to_value(annotations).unwrap(), current);
         for key in [
             "dev.pichi.scute.digest",
-            "dev.pichi.scute.size",
+            "dev.pichi.scute.blocks",
             "dev.pichi.scute.verity.digest",
         ] {
             let mut missing = current.clone();
@@ -484,7 +486,6 @@ mod tests {
             unreachable!()
         };
         scute.annotations.digest = scute.digest.clone();
-        scute.annotations.size = NonZeroU64::new(scute.size).unwrap().into();
         scute.annotations.verity_digest = Digest::Sha256([0x34; 32]);
         manifest.validate().unwrap();
         let original = manifest.layers[0].clone();
@@ -500,19 +501,17 @@ mod tests {
             })
         ));
         manifest.layers[0] = original.clone();
-        for size in [1023, 1025] {
+        for size in [4095, 4097] {
             let Layer::Scute(scute) = &mut manifest.layers[0] else {
                 unreachable!()
             };
-            scute.annotations.size = NonZeroU64::new(size).unwrap().into();
+            scute.size = size;
             assert!(manifest.validate().is_err());
         }
         let Layer::Scute(mut compressed) = original else {
             unreachable!()
         };
         compressed.size = 100;
-        // Existing format permits a partial final block in inherited scutes.
-        compressed.annotations.size = NonZeroU64::new(1023).unwrap().into();
         manifest.layers[0] = Layer::Scute(crate::artifact::ScuteDescriptor {
             media_type: crate::artifact::Compressable::Zstd(Default::default()),
             ..compressed
@@ -521,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_padded_scute_extent() {
+    fn scute_block_count_must_fit_in_bytes() {
         let mut manifest = sample_base_manifest();
         let Layer::Scute(scute) = &mut manifest.layers[0] else {
             unreachable!()
@@ -533,18 +532,13 @@ mod tests {
                 .parse::<devmap_core::BlockSize<devmap_verity::Constraint>>()
                 .unwrap()
                 .into();
-            for size in [
-                block_size - 1,
-                block_size,
-                block_size + 1,
-                u64::MAX - (block_size - 1),
-                u64::MAX,
-            ] {
+            let max = u64::MAX / block_size;
+            for blocks in [1, max, max + 1] {
                 let Layer::Scute(scute) = &mut manifest.layers[0] else {
                     unreachable!()
                 };
-                scute.annotations.size = NonZeroU64::new(size).unwrap().into();
-                assert_eq!(manifest.validate().is_ok(), size != u64::MAX);
+                scute.annotations.blocks = NonZeroU64::new(blocks).unwrap().into();
+                assert_eq!(manifest.validate().is_ok(), blocks <= max);
             }
         }
     }
@@ -558,10 +552,10 @@ mod tests {
             layers: vec![Layer::Scute(ScuteDescriptor {
                 media_type: crate::artifact::Compressable::Raw(Default::default()),
                 digest: Digest::Sha256([0x11; 32]),
-                size: 1024,
+                size: 4096,
                 annotations: ScuteAnnotations {
                     digest: Digest::Sha256([0x11; 32]),
-                    size: NonZeroU64::new(1024).unwrap().into(),
+                    blocks: NonZeroU64::new(1).unwrap().into(),
                     verity_digest: Digest::Sha256([0x22; 32]),
                     salt: Salt::new(&[0; 32]).unwrap().into(),
                 },
@@ -661,6 +655,11 @@ mod tests {
             .parse::<devmap_core::BlockSize<devmap_verity::Constraint>>()
             .unwrap()
             .into();
+        assert!(m.validate().is_err());
+        let Layer::Scute(scute) = &mut m.layers[0] else {
+            unreachable!()
+        };
+        scute.annotations.blocks = NonZeroU64::new(2).unwrap().into();
         m.validate().unwrap();
     }
 
@@ -816,7 +815,7 @@ mod tests {
             size: 0,
             annotations: ScuteAnnotations {
                 digest: Digest::Sha256([0x11; 32]),
-                size: NonZeroU64::new(1024).unwrap().into(),
+                blocks: NonZeroU64::new(1).unwrap().into(),
                 verity_digest: Digest::Sha256([0x22; 32]),
                 salt: Salt::new(&[0xde, 0xad, 0xbe, 0xef]).unwrap().into(),
             },
@@ -857,7 +856,7 @@ mod tests {
             size: 0,
             annotations: ScuteAnnotations {
                 digest: Digest::Sha256([0x11; 32]),
-                size: NonZeroU64::new(1024).unwrap().into(),
+                blocks: NonZeroU64::new(1).unwrap().into(),
                 verity_digest: Digest::Sha256([0x22; 32]),
                 salt: Salt::new(&[0xde, 0xad, 0xbe, 0xef]).unwrap().into(),
             },
