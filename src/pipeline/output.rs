@@ -250,7 +250,7 @@ mod tests {
             annotations["example.org/source"] = name.into();
             if let Some(seed) = seed {
                 let bytes = vec![seed; 8192];
-                let (_, tree, hash) = bytes.scute_files([0; 32]);
+                let (header, tree, hash) = bytes.scute_files([0; 32]);
                 self.roots.insert(name.into(), hash);
                 let digest = self.blob(&bytes);
                 layers.push(serde_json::json!({
@@ -260,7 +260,7 @@ mod tests {
                     "annotations": {
                         "dev.pichi.scute.verity.salt": "00".repeat(32),
                         "dev.pichi.scute.digest": digest,
-                        "dev.pichi.scute.size": bytes.len().to_string(),
+                        "dev.pichi.scute.blocks": header.parameters.data.count.to_string(),
                         "dev.pichi.scute.verity.digest": <Digest>::Sha256(Sha256::digest(&tree).into()).to_string(),
                     }
                 }));

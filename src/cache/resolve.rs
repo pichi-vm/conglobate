@@ -173,11 +173,10 @@ mod tests {
             let mut layers = Vec::new();
             let mut parent = [0; 32];
             for compressed in [false, true] {
-                let data = vec![7; if compressed { 4097 } else { 8192 }];
+                let data = vec![7; if compressed { 4096 } else { 8192 }];
                 use crate::cache::tests::ScuteFixture as _;
-                let (_, tree, root) = data.scute_files(parent);
+                let (header, tree, root) = data.scute_files(parent);
                 let data_digest = Digest::Sha256(Sha256::digest(&data).into());
-                let data_size = data.len();
                 let bytes = if compressed {
                     b"unread encoded scute".to_vec()
                 } else {
@@ -190,7 +189,7 @@ mod tests {
                     size: bytes.len() as u64,
                     annotations: ScuteAnnotations {
                         digest: data_digest,
-                        size: std::num::NonZeroU64::new(data_size as u64).unwrap().into(),
+                        blocks: header.parameters.data.count.into(),
                         verity_digest: Digest::Sha256(Sha256::digest(&tree).into()),
                         salt: devmap_verity::Salt::new(&parent).unwrap().into(),
                     },

@@ -4,7 +4,8 @@
 use super::{Cache, CacheError, ResolvedImage};
 use crate::artifact::Layer;
 use carapace::{Chain, Scute};
-use devmap_verity::{Algorithm, HashType, Header};
+use devmap_core::Geometry;
+use devmap_verity::{Algorithm, Constraint, HashType, Header};
 use rustix::fs::{Dir, OFlags};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -27,13 +28,17 @@ impl FromIndex for Chain {
         let mut parent = root;
         let mut scutes = Vec::new();
         for layer in image.manifest().layers.iter().rev() {
-            if !matches!(layer, Layer::Scute(_)) {
+            let Layer::Scute(descriptor) = layer else {
                 continue;
-            }
+            };
             if parent == [0; 32] {
                 return Err(CacheError::Invalid("scutes are not in base-to-tip order"));
             }
-            let (scute, previous) = cache.prepared_scute(layer, parent)?;
+            let geometry = Geometry {
+                size: *image.manifest().annotations.verity.data_block_size,
+                count: *descriptor.annotations.blocks,
+            };
+            let (scute, previous) = cache.prepared_scute(layer, geometry, parent)?;
             scutes.push(scute);
             parent = previous;
         }
@@ -54,6 +59,7 @@ impl Cache {
     fn prepared_scute(
         &self,
         layer: &Layer,
+        geometry: Geometry<Constraint>,
         root: [u8; 32],
     ) -> Result<(Scute, [u8; 32]), CacheError> {
         let digest = layer.digest();
@@ -78,10 +84,11 @@ impl Cache {
             let parameters = &header.parameters;
             // The manifest tip is SHA-256. Inspect only the root tree block to
             // select a cached variant; do not reconstruct or scan the tree.
-            if parameters.algorithm != Algorithm::Sha256 || parameters.hash_type != HashType::Normal
+            if parameters.data != geometry
+                || parameters.algorithm != Algorithm::Sha256
+                || parameters.hash_type != HashType::Normal
             {
-                // Another image may have prepared this source with a different
-                // hash convention. It cannot satisfy this SHA-256 chain tip.
+                // Other images may have prepared the same source with different parameters.
                 continue;
             }
             let parent: [u8; 32] = parameters
@@ -97,7 +104,7 @@ impl Cache {
             if hash.metadata()?.len() != header.total_size()? {
                 return Err(CacheError::Invalid("prepared hash extent mismatch"));
             }
-            let data_path = if layer.is_zstd_variant() || layer.size() != size {
+            let data_path = if layer.is_zstd_variant() {
                 directory.join(format!("{size}.deflated"))
             } else {
                 source.clone()
